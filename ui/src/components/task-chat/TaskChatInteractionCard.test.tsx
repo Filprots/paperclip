@@ -1040,6 +1040,21 @@ describe("TaskChatInteractionCard", () => {
       .toBe(`/issues/owner#document-copy&revision=reviewed-v1&interaction=${interaction.id}`);
   });
 
+  // irris: with requireReasonOn: [] a reject offers an optional reason and waits on its item ("Next"), instead of moving on
+  it("keeps an optional reject on its item with the reason box and a Next button", async () => {
+    const interaction = { ...pendingRequestItemVerdictsInteraction,
+      payload: { ...pendingRequestItemVerdictsInteraction.payload, requireReasonOn: [] } };
+    flushSync(() => root.render(<TooltipProvider><ThemeProvider><TaskChatInteractionCard item={interactionItem(interaction)} presentation="takeover" onSubmitInteractionVerdicts={() => undefined} /></ThemeProvider></TooltipProvider>));
+    expect(container.textContent).toContain("1 of 5");
+    await act(async () => Array.from(container.querySelectorAll("button")).find((button) => button.textContent?.trim() === "reject")!.click());
+    expect(container.textContent).toContain("1 of 5");
+    expect(container.querySelector("textarea")?.getAttribute("placeholder")).toContain("Optional");
+    const next = Array.from(container.querySelectorAll("button")).find((button) => button.textContent?.trim() === "Next");
+    expect(next?.disabled).toBe(false);
+    await act(async () => next!.click());
+    expect(container.textContent).toContain("2 of 5");
+  });
+
   it("paginates item verdicts instead of expanding the whole review set", async () => {
     flushSync(() => {
       root.render(

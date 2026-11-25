@@ -3380,6 +3380,9 @@ function RequestItemVerdictsCard({
   );
   const allowBulkApprove = payload.allowBulkApprove !== false && enabledVerdicts.includes("approve");
   const reasonLabel = payload.reasonLabel ?? "Reason";
+  // irris: a reject always offers the reason box; it is required only for the verdicts in requireReasonOn (a card with
+  // requireReasonOn: [] gets an optional reason, as the board asked: "reject has the box, but it's not obligatory to fill")
+  const offersReason = (verdict: RequestItemVerdictValue) => requireReasonOn.has(verdict) || verdict === "reject";
 
   const resolvedById = useMemo(
     () => new Map<string, RequestItemVerdictsResultItem>((interaction.result?.items ?? []).map((item) => [item.id, item])),
@@ -3592,8 +3595,8 @@ function RequestItemVerdictsCard({
                 </div>
               </div>
 
-              {/* Draft reason field (S2) — reveals when the draft verdict needs a reason */}
-              {!resolved && !applying && draft && requireReasonOn.has(draft.verdict) ? (
+              {/* Draft reason field (S2) — reveals when the draft verdict needs or offers a reason */}
+              {!resolved && !applying && draft && offersReason(draft.verdict) ? (
                 <div className="mt-3 space-y-1.5">
                   <label
                     htmlFor={`${interaction.id}-${item.id}-reason`}
@@ -3605,7 +3608,9 @@ function RequestItemVerdictsCard({
                     id={`${interaction.id}-${item.id}-reason`}
                     value={draft.reason}
                     onChange={(event) => setDraftReason(item.id, event.target.value)}
-                    placeholder="Give the agent a reason so it can act on this item."
+                    placeholder={requireReasonOn.has(draft.verdict)
+                      ? "Give the agent a reason so it can act on this item."
+                      : "Optional — leave it empty to reject without a reason."}
                     aria-invalid={attempted && invalidDraftIds.has(item.id)}
                     className={cn(
                       "min-h-16 bg-background text-sm",

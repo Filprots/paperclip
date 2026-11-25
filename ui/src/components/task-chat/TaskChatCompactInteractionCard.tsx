@@ -1628,6 +1628,10 @@ function ItemVerdictsCard({
   const requireReasonOn = new Set(
     interaction.payload.requireReasonOn ?? ["reject"],
   );
+  // irris: a reject always offers the reason box (optional unless in requireReasonOn); an optional reject stays on its
+  // item until the person moves on, so the box can be used
+  const offersReason = (verdict: RequestItemVerdictValue) =>
+    requireReasonOn.has(verdict) || verdict === "reject";
 
   useEffect(
     () =>
@@ -1683,7 +1687,7 @@ function ItemVerdictsCard({
       });
       return next;
     });
-    if (!requireReasonOn.has(verdict)) advance();
+    if (!offersReason(verdict)) advance();
   }
 
   function setReason(reason: string) {
@@ -1697,7 +1701,7 @@ function ItemVerdictsCard({
   }
 
   function confirmRejectionReason() {
-    if (!draft?.reason.trim()) return;
+    if (!draft || (requireReasonOn.has(draft.verdict) && !draft.reason.trim())) return;
     setDrafts((current) => {
       const next = new Map(current);
       const existing = next.get(item.id);
@@ -1853,7 +1857,7 @@ function ItemVerdictsCard({
           ))}
         </div>
       )}
-      {!resolved && draft && requireReasonOn.has(draft.verdict) ? (
+      {!resolved && draft && offersReason(draft.verdict) ? (
         <div className="mt-2 space-y-1.5">
           <label
             htmlFor={`${interaction.id}-${item.id}-reason`}
@@ -1865,7 +1869,7 @@ function ItemVerdictsCard({
             id={`${interaction.id}-${item.id}-reason`}
             value={draft.reason}
             onChange={(event) => setReason(event.target.value)}
-            placeholder="Add a short reason"
+            placeholder={requireReasonOn.has(draft.verdict) ? "Add a short reason" : "Optional — leave it empty to reject without a reason"}
             className={TAKEOVER_TEXTAREA_CLASS}
             autoFocus
           />
@@ -1874,10 +1878,10 @@ function ItemVerdictsCard({
               type="button"
               size="sm"
               variant="outline"
-              disabled={!draft.reason.trim() || working}
+              disabled={(requireReasonOn.has(draft.verdict) && !draft.reason.trim()) || working}
               onClick={confirmRejectionReason}
             >
-              Submit rejection reason
+              {requireReasonOn.has(draft.verdict) ? "Submit rejection reason" : "Next"}
             </Button>
           </div>
         </div>
