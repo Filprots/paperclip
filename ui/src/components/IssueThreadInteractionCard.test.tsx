@@ -1284,6 +1284,35 @@ describe("IssueThreadInteractionCard", () => {
       .toBe(`/issues/document-owner#document-copy&revision=reviewed-v1&interaction=${pendingRequestItemVerdictsInteraction.id}`);
   });
 
+  // irris: a reject always offers the reason box; with requireReasonOn: [] it is optional (the board: "reject has the box,
+  // but it's not obligatory to fill")
+  it("offers an optional reason box on reject when no reason is required, and applies with or without one", async () => {
+    const onSubmitInteractionVerdicts = vi.fn(async () => undefined);
+    const interaction = { ...pendingRequestItemVerdictsInteraction,
+      payload: { ...pendingRequestItemVerdictsInteraction.payload, requireReasonOn: [], reasonLabel: "Optional: what should change?" } };
+    const host = renderCard({ interaction, onSubmitInteractionVerdicts });
+    const [first, second] = interaction.payload.items.map((item) => item.id);
+    const click = async (el: Element | null | undefined) => act(async () => { el?.dispatchEvent(new MouseEvent("click", { bubbles: true })); });
+    await click(host.querySelector(`[data-item-id="${first}"] button[data-verdict="reject"]`));
+    const box = host.querySelector<HTMLTextAreaElement>(`[data-item-id="${first}"] textarea`);
+    expect(box).toBeTruthy();
+    expect(box?.getAttribute("placeholder")).toContain("Optional");
+    expect(host.textContent).toContain("Optional: what should change?");
+    await click(host.querySelector(`[data-item-id="${second}"] button[data-verdict="reject"]`));
+    const second_box = host.querySelector<HTMLTextAreaElement>(`[data-item-id="${second}"] textarea`)!;
+    await act(async () => {
+      const set = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!;
+      set.call(second_box, "Shorter title");
+      second_box.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await click(Array.from(host.querySelectorAll("button")).find((button) => button.textContent?.includes("Apply 2 decisions")));
+    expect(onSubmitInteractionVerdicts).toHaveBeenCalledWith(
+      expect.objectContaining({ kind: "request_item_verdicts" }),
+      [{ id: first, verdict: "reject", reason: undefined }, { id: second, verdict: "reject", reason: "Shorter title" }],
+    );
+    expect(host.textContent).not.toContain("A reason is required");
+  });
+
   it("submits an approve verdict once a draft is marked and applied", async () => {
     const onSubmitInteractionVerdicts = vi.fn(async () => undefined);
     const host = renderCard({
