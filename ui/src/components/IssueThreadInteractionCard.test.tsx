@@ -250,6 +250,24 @@ describe("IssueThreadInteractionCard", () => {
 
   ;
 
+  it("renders a question's help text as Markdown, so a decision page's link can be opened (irris)", () => {
+    const base = pendingAskUserQuestionsInteraction;
+    const interaction = {
+      ...base,
+      payload: {
+        ...base.payload,
+        questions: base.payload.questions.map((question, index) => index === 0
+          ? { ...question, helpText: "Read [the decision page](/api/attachments/att-1/content) before you answer." }
+          : question),
+      },
+    };
+    const host = renderCard({ interaction, onSubmitInteractionAnswers: vi.fn() });
+    const link = host.querySelector<HTMLAnchorElement>('a[href="/api/attachments/att-1/content"]');
+    expect(link?.textContent).toBe("the decision page");
+    expect(host.textContent).toContain("before you answer.");
+    expect(host.textContent).not.toContain("[the decision page]");
+  });
+
   it("exposes pending question options as selectable radio and checkbox controls", () => {
     const host = renderCard({
       interaction: pendingAskUserQuestionsInteraction,

@@ -471,9 +471,10 @@ function ReceiptDisclosure({
               ) : null}
               <p className="text-sm text-foreground">{question.prompt}</p>
               {question.helpText ? (
-                <p className="mt-0.5 text-xs text-muted-foreground">
+                // irris: the help text is Markdown, as on the open card (a decision page's link stays a link)
+                <MarkdownBody className="mt-0.5 text-xs text-muted-foreground" mediaMode="reference">
                   {question.helpText}
-                </p>
+                </MarkdownBody>
               ) : null}
               <p className="mt-1 text-sm font-medium text-foreground">
                 Answer: {values.length > 0 ? values.join(", ") : "No answer"}

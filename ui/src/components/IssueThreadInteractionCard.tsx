@@ -1500,9 +1500,10 @@ function AskUserQuestionsCard({
                     <PromptText>{question.prompt}</PromptText>
                   </div>
                   {question.helpText ? (
-                    <p className="mt-1 text-sm leading-6 text-muted-foreground">
+                    // irris: the help text is Markdown, so a card can link its decision page (links open, media stays inert)
+                    <MarkdownBody className="mt-1 text-sm leading-6 text-muted-foreground" externalReferences={externalReferences} mediaMode="reference">
                       {question.helpText}
-                    </p>
+                    </MarkdownBody>
                   ) : null}
                 </div>
                 <TaskField
