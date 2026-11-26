@@ -122,6 +122,21 @@ export function BreadcrumbBar({ taskDetailLayout = false, showPropertiesToggle =
     </Button>
   );
 
+  // irris: on a phone a task page that sets a panel control (the task sheet: properties, files) gets its button here
+  const mobilePanelButton = isMobile && breadcrumbPanelControl ? (
+    <Button
+      variant="ghost"
+      size="icon-sm"
+      className="ml-1 size-9 shrink-0 text-muted-foreground"
+      onClick={breadcrumbPanelControl.onToggle}
+      aria-label={breadcrumbPanelControl.open ? "Close the task panel" : "Open the task panel: properties and files"}
+      title={breadcrumbPanelControl.open ? "Close the task panel" : "Task panel: properties and files"}
+      data-testid="mobile-task-panel-button"
+    >
+      {breadcrumbPanelControl.open ? <PanelRightClose className="h-4 w-4" /> : <PanelRightOpen className="h-4 w-4" />}
+    </Button>
+  ) : null;
+
   const currentCrumb = breadcrumbs[breadcrumbs.length - 1];
   if (isMobile && breadcrumbs[0]?.label === "Tasks" && currentCrumb.identifier) {
     return (
@@ -134,6 +149,7 @@ export function BreadcrumbBar({ taskDetailLayout = false, showPropertiesToggle =
           <span className="min-w-0 flex-1 truncate" title={currentCrumb.label}>{currentCrumb.label}</span>
           <CrumbIdentifier identifier={currentCrumb.identifier} />
         </h1>
+        {mobilePanelButton}
         {globalToolbarSlots}
       </div>
     );
@@ -230,7 +246,7 @@ export function BreadcrumbBar({ taskDetailLayout = false, showPropertiesToggle =
           <span className="ml-2 flex shrink-0 items-center">{breadcrumbs[0].trailing}</span>
         ) : null}
         {globalToolbarSlots}
-        {propertiesToggle}
+        {propertiesToggle ?? mobilePanelButton}
       </div>
     );
   }
@@ -246,7 +262,7 @@ export function BreadcrumbBar({ taskDetailLayout = false, showPropertiesToggle =
       {menuButton}
       {breadcrumbTrail}
       {globalToolbarSlots}
-      {propertiesToggle}
+      {propertiesToggle ?? mobilePanelButton}
     </div>
   );
 }

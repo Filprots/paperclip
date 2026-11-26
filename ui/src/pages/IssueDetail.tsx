@@ -6004,6 +6004,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   ]);
 
   useEffect(() => {
+    if (isMobile && taskChatShellEnabled) return; // irris: the phone's own control is set below (the task sheet)
     if (!streamlinedTaskDetailEnabled || !taskChatShellEnabled || !issue?.id) {
       setBreadcrumbPanelControl(null);
       return;
@@ -6016,6 +6017,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
 
     return () => setBreadcrumbPanelControl(null);
   }, [
+    isMobile,
     issue?.id,
     panelVisible,
     setBreadcrumbPanelControl,
@@ -6704,6 +6706,21 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       ),
     [attachments, promotedOutputAttachmentIds],
   );
+  // irris: on a phone the chat-style task view had no way to the task's sheet (its side panel): the panel and its header
+  // button are desktop-only and the sheet opened only from the Inbox, so a task's files could not be reached (the board,
+  // 2026-11-26). The phone header gets the panel button: it opens the sheet, on the Artifacts tab when the task has files.
+  const mobileTaskHasFiles = attachmentList.length > 0;
+  useEffect(() => {
+    if (!isMobile || !taskChatShellEnabled || !issue?.id) return;
+    setBreadcrumbPanelControl({
+      open: mobilePropsOpen,
+      onToggle: () => {
+        if (!mobilePropsOpen && mobileTaskHasFiles) registerArtifactTab();
+        setMobilePropsOpen(!mobilePropsOpen);
+      },
+    });
+    return () => setBreadcrumbPanelControl(null);
+  }, [isMobile, issue?.id, mobilePropsOpen, mobileTaskHasFiles, registerArtifactTab, setBreadcrumbPanelControl, taskChatShellEnabled]);
   const copyIssueToClipboard = async () => {
     if (!issue) return;
     const decodeEntities = (text: string) => {

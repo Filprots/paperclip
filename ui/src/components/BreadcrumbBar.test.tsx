@@ -309,6 +309,34 @@ describe("BreadcrumbBar", () => {
     expect(rootCrumb?.classList).toContain("hover:text-foreground");
   });
 
+  it("gives a phone's task header a button for the page's panel control: the task sheet with its files (irris)", async () => {
+    viewport.isMobile = true;
+    const onToggle = vi.fn();
+    await act(async () => {
+      root.render(
+        <BreadcrumbProvider>
+          <TaskBreadcrumbs identifier="TES-3" sourceHref="/TES/issues" panelControl={{ open: false, onToggle }} />
+        </BreadcrumbProvider>,
+      );
+    });
+    const button = container.querySelector<HTMLButtonElement>('[data-testid="mobile-task-panel-button"]');
+    expect(button?.getAttribute("aria-label")).toBe("Open the task panel: properties and files");
+    act(() => button?.click());
+    expect(onToggle).toHaveBeenCalledOnce();
+  });
+
+  it("shows no phone panel button on a task page without a panel control (irris)", async () => {
+    viewport.isMobile = true;
+    await act(async () => {
+      root.render(
+        <BreadcrumbProvider>
+          <TaskBreadcrumbs identifier="TES-3" sourceHref="/TES/issues" />
+        </BreadcrumbProvider>,
+      );
+    });
+    expect(container.querySelector('[data-testid="mobile-task-panel-button"]')).toBeNull();
+  });
+
   it("routes the single task-detail panel button through a page override", async () => {
     const onToggle = vi.fn();
     const panelControl = { open: false, onToggle };
