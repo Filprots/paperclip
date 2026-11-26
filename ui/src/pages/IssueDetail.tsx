@@ -6204,6 +6204,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   ]);
 
   useEffect(() => {
+    if (isMobile && taskChatShellEnabled) return; // irris: the phone's own control is set below (it opens on the files)
     if ((!streamlinedTaskDetailEnabled && !isAgentChatRoute) || !taskChatShellEnabled || !issue?.id) {
       setBreadcrumbPanelControl(null);
       return;
@@ -6925,6 +6926,21 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       ),
     [attachments, promotedOutputAttachmentIds],
   );
+  // irris: on a phone the task's header button (upstream's since 2026.1207.0, #23046) opens the task sheet on the Artifacts
+  // tab when the task has files: the board decides on the phone, and a task's files are what it opens the sheet for
+  // (the board, 2026-11-26: "on mobile i dont even see an artifacts for the task").
+  const mobileTaskHasFiles = attachmentList.length > 0;
+  useEffect(() => {
+    if (!isMobile || !taskChatShellEnabled || !issue?.id) return;
+    setBreadcrumbPanelControl({
+      open: mobilePropsOpen,
+      onToggle: () => {
+        if (!mobilePropsOpen && mobileTaskHasFiles) registerArtifactTab();
+        setMobilePropsOpen(!mobilePropsOpen);
+      },
+    });
+    return () => setBreadcrumbPanelControl(null);
+  }, [isMobile, issue?.id, mobilePropsOpen, mobileTaskHasFiles, registerArtifactTab, setBreadcrumbPanelControl, taskChatShellEnabled]);
   const copyIssueToClipboard = async () => {
     if (!issue) return;
     const decodeEntities = (text: string) => {
