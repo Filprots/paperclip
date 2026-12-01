@@ -97,12 +97,21 @@ async function hasCurrentPublicationReceipt(db: Db, companyId: string, receipts:
   return false;
 }
 
+/** irris: Markdown quote lines ("> …") carry someone else's words, such as a customer's chat message copied into a
+ * support task or a person quoted in a brief. They are not the task's instruction, so they cannot make a file or a
+ * task document a requested output: "send us your DXF files" from a customer is not a file the agent must publish.
+ */
+export function withoutQuotedLines(objective: string): string {
+  return objective.split("\n").filter(line => !/^\s*>/u.test(line)).join("\n");
+}
+
 /** Recognize explicit output requests, not incidental mentions of source files.
  * The current server-bound objective is authoritative; summaries cannot invent
  * an output requirement or erase a user's request for a file.
  */
 export function explicitlyRequestsFileOutput(objective: string): boolean {
-  return deliverableLabelNamesFile(objective) || explicitlyRequestsFileOutputBySentence(objective);
+  const unquoted = withoutQuotedLines(objective); // irris: a quoted line (a customer's words) is never a request
+  return deliverableLabelNamesFile(unquoted) || explicitlyRequestsFileOutputBySentence(unquoted);
 }
 
 function deliverableLabelNamesFile(objective: string): boolean {
@@ -243,9 +252,14 @@ function explicitlyRequestsFileOutputBySentence(objective: string): boolean {
 
 /** An explicitly requested document on the task must be published there. */
 export function explicitlyRequestsTaskDocumentOutput(objective: string): boolean {
+  return requestedTaskDocumentStatement(objective) !== undefined;
+}
+
+/** irris: the statement of the objective that asks for a task document, so a refusal can quote it. */
+export function requestedTaskDocumentStatement(objective: string): string | undefined {
   // Keep comma-separated conditions with their imperative. This is a narrow
   // unconditional-output guard, not an interpreter of whether a condition held.
-  return objective.split(/(?:[.!?](?:\s|$)|\n|;)/iu).some(statement => {
+  return withoutQuotedLines(objective).split(/(?:[.!?](?:\s|$)|\n|;)/iu).find(statement => {
     // Check conditions before separating contrastive instructions: "create a
     // document, but only if ..." must not become an unconditional requirement.
     if (/\b(?:if|unless|when|once|otherwise|provided that|in case)\b/iu.test(statement)) return false;
@@ -327,6 +341,13 @@ export async function publishedTaskDocuments(db: Db, binding: { companyId: strin
   return saved.filter(document => Object.values(record(document.resultJson?.semanticToolReceipts)).some(value => {
     const receipt = record(value), result = record(receipt.result), published = record(result.document);
     return receipt.operationId === "write_document" && isCommittedToolReceiptResult(result)
+      && published.id === document.id && published.latestRevisionId === document.revisionId;
+  }) || Object.values(record(document.resultJson?.apiToolReceipts)).some(value => {
+    // irris: a document saved through the run's API tool (PUT /api/issues/{id}/documents/{key}) has the same
+    // server-written proof: the authority records the completed call and its response in the run's apiToolReceipts.
+    const receipt = record(value), call = record(receipt.result), published = record(call.data);
+    return receipt.operationId === "PUT /api/issues/{id}/documents/{key}" && receipt.state === "completed"
+      && call.ok === true && published.issueId === binding.issueId
       && published.id === document.id && published.latestRevisionId === document.revisionId;
   })).map(({ id, revisionId, key, issuePrefix, issueIdentifier }) => ({ id, revisionId, key,
     href: `/${encodeURIComponent(issuePrefix)}/issues/${encodeURIComponent(issueIdentifier ?? binding.issueId)}#document-${encodeURIComponent(key)}` }));
@@ -421,7 +442,18 @@ export async function validateNativeDeliverableEvidence(
     }
   }
   if (taskDocumentRequested && !publishedTaskDocument && !registeredAttachment) {
-    throw new NativeDeliverableEvidenceError("The requested document has not been published on this task. Use write_document, or register_deliverable with its verified attachment receipt. A workspace path or final message alone is not the requested task document. Reuse completed work without requesting a new completion approval.");
+    // irris: name the sentence that asked for the document and the documents the task has, so an agent whose
+    // document is already there knows why it does not count (IRS-2197: four documents, a refusal that named none).
+    const asked = requestedTaskDocumentStatement(binding.objective)?.trim().slice(0, 240);
+    const present = (await db.select({ key: issueDocuments.key }).from(issueDocuments)
+      .where(and(eq(issueDocuments.companyId, binding.companyId), eq(issueDocuments.issueId, binding.issueId))))
+      .map(row => row.key);
+    throw new NativeDeliverableEvidenceError("The requested document has not been published on this task."
+      + (asked ? ` The task asks for it here: "${asked}".` : "")
+      + (present.length
+        ? ` Documents on this task: ${present.join(", ")}. None counts, because its latest revision was not saved by a run of this task (write_document, or PUT /api/issues/{id}/documents/{key} through the API tool); save the one that answers the request again from this run.`
+        : " This task has no document yet.")
+      + " Use write_document, or register_deliverable with its verified attachment receipt. A workspace path or final message alone is not the requested task document. Reuse completed work without requesting a new completion approval.");
   }
   if (fileRequested && !registeredAttachment) {
     const query = db.select().from(issueWorkProducts).where(and(

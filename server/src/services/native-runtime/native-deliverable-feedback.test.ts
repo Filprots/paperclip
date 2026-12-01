@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { explicitlyRequestsFileOutput, explicitlyRequestsTaskDocumentOutput } from "./native-deliverable-feedback.js";
+import { explicitlyRequestsFileOutput, explicitlyRequestsTaskDocumentOutput, requestedTaskDocumentStatement } from "./native-deliverable-feedback.js";
 
 describe("explicit file output requirements", () => {
   it.each([
@@ -265,5 +265,34 @@ describe("deliverable labels that name files", () => {
     "Deliverable: index.html with the full markup inline in the reply",
   ])("does not treat this as a labelled file output: %s", objective => {
     expect(explicitlyRequestsFileOutput(objective)).toBe(false);
+  });
+});
+
+// irris: a customer's words quoted into a support task are not the task's instruction (IRS-2261, 2026-11-30).
+describe("quoted lines are not requests", () => {
+  const supportChat = [
+    "Support chat: IRRISketch.com — 2026-11-30",
+    "Messages from the support chat **IRRISketch.com** (whatsapp, account `german`).",
+    "**Theo Wirtz** 14:35:",
+    "> [photo] COMMUNITY CALL 📣 We need your help!",
+    "> You can now import and export DXF files in IRRISketch.",
+    "> ✅ Feel free to send us your DXF files so we can reproduce it ourselves. No need to adjust anything.",
+    "**Les Ansley** 14:37:",
+    "> [file] Screenshot 2026-11-30 at 15.36.00.png",
+    "---",
+    "Understand, route (todo / Tutor / MiniFil), and if an answer is due: propose it with messenger_propose_reply.",
+  ].join("\n");
+  it("does not require a file for a quoted customer message", () => {
+    expect(explicitlyRequestsFileOutput(supportChat)).toBe(false);
+  });
+  it("does not require a task document for a quoted line", () => {
+    expect(explicitlyRequestsTaskDocumentOutput("Read the chat.\n> Please create a document on this task.")).toBe(false);
+  });
+  it("still requires a file the task itself asks for, below a quote", () => {
+    expect(explicitlyRequestsFileOutput(supportChat + "\nExport the drawing as a PDF file.")).toBe(true);
+  });
+  it("names the statement that asks for a task document", () => {
+    expect(requestedTaskDocumentStatement("Deploy it. Write the candidate report and the staging deploy sheet as a document on this task, then a sub-task for MiniFil."))
+      .toBe("Write the candidate report and the staging deploy sheet as a document on this task, then a sub-task for MiniFil");
   });
 });
