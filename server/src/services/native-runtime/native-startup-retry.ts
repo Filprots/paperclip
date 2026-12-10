@@ -113,6 +113,70 @@ function credentialEvidenceFilter(credential: ProviderLimitCredential) {
 }
 
 /**
+ * irris: the accounts among `grantIds` that are out of allowance now, for the
+ * whole company: on each account, the newest runs of any agent, until one
+ * succeeded there (the allowance came back), each holding until its reported
+ * reset or the default cooldown. A billing refusal holds the default cooldown
+ * too, so a connection pool tries the account again later. Maps grant id to
+ * the time its allowance is expected back. Used by connection pools to skip an
+ * account and to free a task pinned to it.
+ */
+export async function grantProviderLimitResets(db: Db, input: {
+  companyId: string; grantIds: readonly string[]; now: Date;
+}): Promise<Map<string, Date>> {
+  const resets = new Map<string, Date>();
+  const grantIds = [...new Set(input.grantIds.filter(id => UUID_PATTERN.test(id)))];
+  if (grantIds.length === 0) return resets;
+  const now = input.now.getTime();
+  const recorded = sql<string | null>`${heartbeatRuns.contextSnapshot} -> 'aiConnection' ->> 'grantId'`;
+  const rows = await db
+    .select({
+      id: heartbeatRuns.id,
+      grantId: recorded,
+      status: heartbeatRuns.status,
+      errorCode: heartbeatRuns.errorCode,
+      observedAt: sql<Date>`coalesce(${heartbeatRuns.finishedAt}, ${heartbeatRuns.updatedAt})`.mapWith(heartbeatRuns.updatedAt),
+      providerFailure: sql<unknown>`${heartbeatRuns.resultJson} -> 'providerFailure'`,
+      retryNotBefore: sql<string | null>`${heartbeatRuns.resultJson} ->> 'retryNotBefore'`,
+    })
+    .from(heartbeatRuns)
+    .where(and(
+      eq(heartbeatRuns.companyId, input.companyId),
+      gte(heartbeatRuns.startedAt, new Date(now - NATIVE_PROVIDER_LIMIT_WINDOW_MS)),
+      inArray(recorded, grantIds),
+      quotaScopeEvidenceFilter(null),
+      or(
+        eq(heartbeatRuns.status, "succeeded"),
+        inArray(heartbeatRuns.errorCode, PROVIDER_LIMIT_ERROR_CODES),
+        inArray(sql<string>`${heartbeatRuns.resultJson} #>> '{providerFailure,category}'`, PROVIDER_LIMIT_CATEGORIES),
+      ),
+    ))
+    .orderBy(desc(sql`coalesce(${heartbeatRuns.finishedAt}, ${heartbeatRuns.updatedAt})`))
+    .limit(LIMIT_EVIDENCE_ROWS * grantIds.length);
+  const settled = new Set<string>();
+  const latest = new Map<string, number>();
+  for (const row of rows) {
+    const grantId = row.grantId;
+    if (!grantId || settled.has(grantId)) continue;
+    // The provider accepted work on this account after this point.
+    if (row.status === "succeeded") { settled.add(grantId); continue; }
+    const failure = readProviderFailure(row.providerFailure);
+    let resetAt: number | null = isProviderQuotaActionRequired({ resultJson: { providerFailure: failure } }, row.observedAt)
+      ? row.observedAt.getTime() + PROVIDER_LIMIT_DEFAULT_COOLDOWN_MS
+      : limitEvidence(failure, row.observedAt, row.id)?.resetAt ?? null;
+    if (resetAt === null && PROVIDER_LIMIT_ERROR_CODES.includes(row.errorCode ?? "")) {
+      const reset = row.retryNotBefore ? Date.parse(row.retryNotBefore) : Number.NaN;
+      resetAt = Number.isFinite(reset) ? reset : row.observedAt.getTime() + PROVIDER_LIMIT_DEFAULT_COOLDOWN_MS;
+    }
+    if (resetAt !== null && resetAt > (latest.get(grantId) ?? 0)) latest.set(grantId, resetAt);
+  }
+  for (const [grantId, resetAt] of latest) {
+    if (resetAt > now) resets.set(grantId, new Date(Math.min(resetAt, now + NATIVE_PROVIDER_LIMIT_WINDOW_MS)));
+  }
+  return resets;
+}
+
+/**
  * Whether any recent run of the agent recorded a provider limit, on any
  * account. Without one no account can be held, so callers skip resolving the
  * account the next run would use. Never decides that a limit applies.

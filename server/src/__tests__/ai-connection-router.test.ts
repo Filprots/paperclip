@@ -555,6 +555,53 @@ describe("durable, authorized connection routing", () => {
       const [secret] = await db.select().from(companySecrets).where(and(eq(companySecrets.companyId, companyId), eq(companySecrets.id, ref.secretId))); expect(secret!.aiSessionEpoch).toBeGreaterThan(0);
     } finally { await first.cleanup(); }
   });
+  // irris (fork patch, the board 2026-12-11): an account out of allowance is skipped, a task pinned to it moves on.
+  it("irris: frees a task pinned to an account that hit its usage limit and gives it the pool's next account", async () => {
+    await instanceSettingsService(db).updateExperimental({ enableAiConnectionRouters: true });
+    const pool = await makePool();
+    const first = await resolve(pool.id, "limit-task");
+    const other = members.find(member => member.id !== first.memberId)!;
+    const limitRun = async (grantId: string, extra = {}) => (await db.insert(heartbeatRuns).values({ companyId, agentId: secondAgentId, status: "failed", errorCode: "native_provider_usage_limit", responsibleUserId: "alice", startedAt: new Date(Date.now() - 60_000), finishedAt: new Date(), contextSnapshot: { aiConnection: { grantId } }, resultJson: { retryNotBefore: new Date(Date.now() + 3_600_000).toISOString() }, ...extra }).returning())[0]!;
+    const inserted: string[] = [];
+    try {
+      inserted.push((await limitRun(first.binding.grantId)).id);
+      // Another agent's limit on the same account counts: the account is out for the whole company.
+      const moved = await resolve(pool.id, "limit-task");
+      expect(moved.memberId).toBe(other.id);
+      const [pin] = await db.select().from(aiConnectionTaskPins).where(and(eq(aiConnectionTaskPins.poolId, pool.id), eq(aiConnectionTaskPins.taskKey, "limit-task")));
+      expect(pin?.member.id).toBe(other.id);
+      // A new task never gets the limited account; the router is not even offered it.
+      expect((await resolve(pool.id, "limit-task-new")).memberId).toBe(other.id);
+      const offered = proposal.mock.calls.at(-1)![2] as AiConnectionRouterRequest;
+      expect(offered.candidates.map(candidate => candidate.member.id)).toEqual([other.id]);
+      // A session on the limited account does not hold the task there.
+      expect((await resolve(pool.id, "limit-task-session", { requireExisting: true, existingGrantId: first.binding.grantId })).memberId).toBe(other.id);
+      // Every account out: the pool waits for the first reset.
+      inserted.push((await limitRun(other.binding.grantId)).id);
+      await expect(resolve(pool.id, "limit-task-all-out")).rejects.toBeInstanceOf(AiConnectionPoolExhausted);
+      // A later success on an account brings it back.
+      inserted.push((await db.insert(heartbeatRuns).values({ companyId, agentId: secondAgentId, status: "succeeded", responsibleUserId: "alice", startedAt: new Date(), finishedAt: new Date(Date.now() + 1000), contextSnapshot: { aiConnection: { grantId: first.binding.grantId } } }).returning())[0]!.id);
+      expect((await resolve(pool.id, "limit-task-back")).memberId).toBe(first.memberId);
+    } finally {
+      for (const id of inserted) await db.delete(heartbeatRuns).where(eq(heartbeatRuns.id, id));
+    }
+  });
+  it("irris: a pooled run that hit a usage limit retries at once instead of waiting for the reset", async () => {
+    const { planProviderLimitResume, providerLimitNextAction } = await import("../services/native-runtime/provider-limit-resume.js");
+    const [pooled] = await db.insert(heartbeatRuns).values({ companyId, agentId: secondAgentId, status: "failed", errorCode: "native_provider_usage_limit", responsibleUserId: "alice", startedAt: new Date(), finishedAt: new Date(), contextSnapshot: { aiRouterSelection: { poolId: randomUUID(), memberId: members[0]!.id } } }).returning();
+    const [plain] = await db.insert(heartbeatRuns).values({ companyId, agentId: secondAgentId, status: "failed", errorCode: "native_provider_usage_limit", responsibleUserId: "alice", startedAt: new Date(), finishedAt: new Date(), contextSnapshot: {} }).returning();
+    try {
+      const plan = await planProviderLimitResume(db, pooled!.id);
+      expect(plan).toMatchObject({ automatic: true, pooled: true, actorId: "alice" });
+      expect(Math.abs(plan.resetAt!.getTime() - Date.now())).toBeLessThan(5_000);
+      expect(providerLimitNextAction(plan)).toContain("next account");
+      // Without a pool nothing changes: no reported reset, no automatic Retry.
+      expect(await planProviderLimitResume(db, plain!.id)).toMatchObject({ automatic: false });
+    } finally {
+      await db.delete(heartbeatRuns).where(eq(heartbeatRuns.id, pooled!.id));
+      await db.delete(heartbeatRuns).where(eq(heartbeatRuns.id, plain!.id));
+    }
+  });
 });
 
 

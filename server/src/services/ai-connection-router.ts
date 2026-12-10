@@ -12,6 +12,7 @@ import { logActivity } from "./activity-log.js";
 import { forbidden, notFound, conflict, unprocessable } from "../errors.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 import { resolvePaperclipRunnerProviderProfile, resolvePaperclipRunnerNativeProviderInput } from "./native-runtime/provider-profile.js";
+import { grantProviderLimitResets } from "./native-runtime/native-startup-retry.js";
 
 const usageCache = new Map<string, { expires: number; value: AiConnectionUsage }>();
 const usageInFlight = new Map<string, Promise<AiConnectionUsage | undefined>>();
@@ -227,13 +228,24 @@ export function aiConnectionRouterService(db: Db, workerManager?: PluginWorkerMa
       if (!row.config.enabled) throw unprocessable("Enable the selected connection pool");
       const plugin = await owner(row.pluginKey);
       if (!workerManager?.isRunning(plugin.id)) throw unprocessable("The connection router worker is unavailable; retry when it is ready");
-      const [pin] = await db.select().from(aiConnectionTaskPins).where(pinWhere);
+      let pin: typeof aiConnectionTaskPins.$inferSelect | undefined = (await db.select().from(aiConnectionTaskPins).where(pinWhere))[0];
       const [cursor] = await db.select().from(aiConnectionRouterCursors).where(and(eq(aiConnectionRouterCursors.poolId, row.id), eq(aiConnectionRouterCursors.companyId, input.companyId)));
       if (!cursor) throw unprocessable("The connection pool cursor is unavailable");
       const pool: AiConnectionPool = { ...row.config, id: row.id, companyId: row.companyId, pluginKey: row.pluginKey, revision: row.revision };
+      // irris: an account out of allowance (a run of any agent hit its limit there, none succeeded since) is
+      // skipped, and a task pinned to it is freed: the task goes on with the pool's next account, in a fresh
+      // session, instead of waiting for that account's reset (the board, 2026-12-11).
+      const limited = await grantProviderLimitResets(db, { companyId: input.companyId, grantIds: pool.members.map((member) => member.binding.grantId), now: new Date() });
+      if (pin && limited.has(pin.member.binding.grantId)) {
+        const freed = pin;
+        await db.delete(aiConnectionTaskPins).where(and(pinWhere, sql`${aiConnectionTaskPins.member} ->> 'id' = ${freed.member.id}`));
+        await logActivity(db, { companyId: input.companyId, actorType: "system", actorId: "system", agentId: input.agentId, action: "ai_connection.pool_failover", entityType: "tool_connection", entityId: row.id, details: { taskKey: input.taskKey, fromMemberId: freed.member.id, limitedUntil: limited.get(freed.member.binding.grantId)!.toISOString() } });
+        pin = undefined;
+      }
       const deadline = Date.now() + 15_000;
       const candidates: AiConnectionRouterRequest["candidates"] = [];
       for (const member of pin ? [pin.member] : pool.members) {
+        if (!pin && limited.has(member.binding.grantId)) continue;
         try {
           const effective = poolMemberRuntimeConfig(member, input.adapterType, input.overrides);
           const selection: AiConnectionRouterSelection = { poolId: row.id, memberId: member.id, binding: member.binding, runtimeConfig: effective.config, notes: effective.notes };
@@ -241,7 +253,7 @@ export function aiConnectionRouterService(db: Db, workerManager?: PluginWorkerMa
           candidates.push({ member, runtimeConfig: effective.config, notes: effective.notes });
         } catch (error) { if (pin) throw error; }
       }
-      if (!pin && input.requireExisting) {
+      if (!pin && input.requireExisting && !(input.existingGrantId && limited.has(input.existingGrantId))) {
         const existing = candidates.find((candidate) => candidate.member.binding.grantId === input.existingGrantId);
         if (!existing) throw unprocessable("Reset this task session before adopting the connection pool");
         candidates.splice(0, candidates.length, existing);
@@ -249,6 +261,10 @@ export function aiConnectionRouterService(db: Db, workerManager?: PluginWorkerMa
       if (pool.mode === "usage_aware" && input.userId) {
         // At most four provider calls at once; the shared deadline bounds the whole pool.
         for (let i = 0; i < candidates.length && Date.now() < deadline; i += 4) await Promise.all(candidates.slice(i, i + 4).map(async (candidate) => { candidate.usage = await probe(candidate.member, input.companyId, input.userId!, deadline); }));
+      }
+      if (!pin && candidates.length === 0 && limited.size > 0) {
+        const soonest = Math.min(...[...limited.values()].map((reset) => reset.getTime()));
+        throw new AiConnectionPoolExhausted(new Date(Math.max(Date.now() + 1000, soonest)).toISOString(), pool.id);
       }
       const authorizedPool = { ...pool, members: candidates.map((candidate) => candidate.member) };
       const result = await workerManager.call(plugin.id, "routeAiConnection", { companyId: input.companyId, pool: authorizedPool, memberOrder: pool.members.map((member) => member.id), agentId: input.agentId, taskKey: input.taskKey, lastMemberId: cursor.lastMemberId, cursorVersion: cursor.version, ...(pin ? { pinnedMemberId: pin.member.id } : {}), candidates, now: new Date().toISOString() }, 5000);

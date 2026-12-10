@@ -128,14 +128,27 @@ async function accountableUser(db: Pick<Db, "select">, run: typeof heartbeatRuns
 }
 
 export type ProviderLimitResumePlan =
-  | { automatic: true; resetAt: Date; actorId: string; estimated?: true }
+  | { automatic: true; resetAt: Date; actorId: string; estimated?: true; pooled?: true }
   | { automatic: false; resetAt: Date | null; estimated?: true };
+
+/**
+ * irris: whether the run took its account from a connection pool. Its task does
+ * not wait for that account's reset: the Retry starts at once and the pool gives
+ * it the next account (ai-connection-router skips an account out of allowance).
+ */
+function pooledRun(run: { contextSnapshot?: unknown }) {
+  return typeof asRecord(asRecord(run.contextSnapshot).aiRouterSelection).poolId === "string";
+}
 
 /** Whether this failed run's task continues by itself once the limit resets. */
 export async function planProviderLimitResume(db: Pick<Db, "select">, runId: string,
   startup?: StartupProviderLimit): Promise<ProviderLimitResumePlan> {
   const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
   if (!run) return { automatic: false, resetAt: null };
+  if (pooledRun(run)) {
+    const actorId = await accountableUser(db, run);
+    if (actorId) return { automatic: true, resetAt: new Date(), actorId, pooled: true };
+  }
   const reset = await readNativeUsageLimitReset(db, run, startup);
   if (!reset) return { automatic: false, resetAt: null };
   // A reset beyond the bounded wait is still reported; only the automatic Retry is bounded.
@@ -146,6 +159,9 @@ export async function planProviderLimitResume(db: Pick<Db, "select">, runId: str
 }
 
 export function providerLimitNextAction(plan: ProviderLimitResumePlan) {
+  if (plan.automatic && plan.pooled) {
+    return "This task's connection pool account reached its usage limit. Paperclip retries the task now on the pool's next account; when every account is out, it waits for the first reset.";
+  }
   if (plan.estimated && plan.resetAt) {
     const unreported = "The provider did not report when its rate limit resets.";
     return plan.automatic
@@ -224,6 +240,8 @@ export async function requestProviderLimitResumeRetry(db: Db, input: {
   if (!run || run.runtimeMode !== "native" || run.status !== "failed" || run.errorCode !== NATIVE_PROVIDER_USAGE_LIMIT)
     return done("source_run_mismatch");
   const reset = await readNativeUsageLimitReset(db, run, holdStartupLimit(action.evidence));
+  const pooled = pooledRun(run);
+  if (!pooled) {
   if (!reset) return done("reset_unknown");
   if (!reset.withinAutomaticWait) {
     // Too far out to wait by itself: the hold names the reset and leaves the
@@ -252,6 +270,7 @@ export async function requestProviderLimitResumeRetry(db: Db, input: {
     return { requested: false, waitUntil: reset.resetAt };
   }
   if (now.getTime() - reset.resetAt.getTime() > STALE_RESET_MS) return done("reset_stale", { resetAt: reset.resetAt.toISOString() });
+  }
   const issueId = action.sourceIssueId;
   const [issue] = await db.select({ status: issues.status, assigneeAgentId: issues.assigneeAgentId }).from(issues)
     .where(and(eq(issues.companyId, run.companyId), eq(issues.id, issueId)));
@@ -276,8 +295,8 @@ export async function requestProviderLimitResumeRetry(db: Db, input: {
       idempotencyKey: `${PROVIDER_LIMIT_RESUME_KEY_PREFIX}${run.id}`, observedRunId: run.id,
       initiatedBy: "provider_limit_reset", prepareChatRetry: input.prepareChatRetry });
     if (!receipt.accepted || !receipt.requestId) return done("retry_stale");
-    await settle(db, action.id, { state: "requested", requestId: receipt.requestId, resetAt: reset.resetAt.toISOString(),
-      requestedAt: now.toISOString() });
+    await settle(db, action.id, { state: "requested", requestId: receipt.requestId, resetAt: reset?.resetAt.toISOString() ?? null,
+      ...(pooled ? { pooled: true } : {}), requestedAt: now.toISOString() });
     return { requested: true, requestId: receipt.requestId };
   } catch (error) {
     // Authority or conversation checks refused it; the visible Retry remains.
