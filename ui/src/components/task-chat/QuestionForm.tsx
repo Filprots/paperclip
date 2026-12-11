@@ -569,9 +569,10 @@ function QuestionFormForRequest({
           {decision ? <span aria-hidden className="text-muted-foreground"> · {question.required ? "Required" : "Optional"}</span> : null}
         </div>
         {question.helpText ? (
-          <p className="mt-1 text-xs leading-4 text-muted-foreground">
+          // irris: the help text is Markdown, so a card can link its decision page (links open, media stays inert)
+          <MarkdownBody mediaMode="reference" linkIssueReferences={false} className="mt-1 text-xs leading-4 text-muted-foreground">
             {question.helpText}
-          </p>
+          </MarkdownBody>
         ) : null}
       </div>
       {question.answerMode === "text" ? (
