@@ -3,6 +3,8 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowDown, ArrowUp, ExternalLink, Loader2, MoreHorizontal, Plus, Search, Trash2, X } from "lucide-react";
 import { aiConnectionRouterAppDefinition, type AiConnectionPool, type AiConnectionPoolConfig, type AiConnectionPoolMember, type AiManagedConnectionSummary, type ToolConnection } from "@paperclipai/shared";
 import { PAPERCLIP_RUNNER_DEFAULT_MODELS } from "@paperclipai/adapter-utils";
+// irris: a new Claude account starts on Paperclip's own Claude default, the model the agents use (todo 2026-12-11_11/01)
+import { DEFAULT_CLAUDE_LOCAL_MODEL } from "@paperclipai/adapter-claude-local";
 import { aiConnectionsApi } from "@/api/ai-connections";
 import { aiConnectionPoolsApi, type PoolInspection } from "@/api/ai-connection-pools";
 import { describeError } from "@/api/errors";
@@ -33,10 +35,35 @@ const configOf = ({ name, enabled, members, mode, thresholdPercent }: AiConnecti
 const emptyConfig = (): AiConnectionPoolConfig => ({ name: "AI connection pool", enabled: false, members: [], mode: "round_robin", thresholdPercent: 90 });
 function memberOf(account: AiManagedConnectionSummary): AiConnectionPoolMember {
   const profile: AiConnectionPoolMember["profile"] = account.provider === "openai" ? { provider: "codex", model: PAPERCLIP_RUNNER_DEFAULT_MODELS.codex }
-    : account.provider === "anthropic" ? { provider: "acpx", acpxAgent: "claude", model: "claude-sonnet-5" }
+    : account.provider === "anthropic" ? { provider: "acpx", acpxAgent: "claude", model: DEFAULT_CLAUDE_LOCAL_MODEL }
     : account.provider === "xai" ? { provider: "acpx", acpxAgent: "grok", model: "grok-4.7" }
     : { provider: "opencode", model: "openrouter/anthropic/claude-sonnet-4.6" };
   return { id: crypto.randomUUID(), binding: { mode: account.ownership === "shared" ? "shared" : "delegated", provider: account.provider, method: account.method, connectionId: account.id, grantId: account.grantId }, profile };
+}
+
+/**
+ * irris: each account's model is chosen from a list, not typed (a typo was saved and failed every run on that account).
+ * The list is the models route's answer for this account: for a Claude API key, the models Anthropic offers that key;
+ * otherwise Paperclip's list for the harness. A model not in the list stays selectable, marked, so nothing changes by
+ * itself; if the list cannot be read, the text field comes back. Todo 2026-12-11_11/01.
+ */
+export function PoolMemberModelSelect({ companyId, member, index, onChange }: { companyId: string; member: AiConnectionPoolMember; index: number; onChange: (model: string) => void }) {
+  const models = useQuery({
+    queryKey: ["pool-member-models", companyId, member.binding.connectionId, member.binding.grantId, member.profile.provider, member.profile.acpxAgent ?? ""],
+    queryFn: () => agentsApi.adapterModels(companyId, "paperclip_runner", { provider: member.profile.provider, acpxAgent: member.profile.acpxAgent, aiConnection: member.binding }),
+    staleTime: 5 * 60_000,
+  });
+  const label = `Model for connection ${index + 1}`;
+  const list = models.data ?? [];
+  if (models.isError || (models.isSuccess && list.length === 0))
+    return <Input aria-label={label} value={member.profile.model} onChange={event => onChange(event.target.value)} />;
+  const current = member.profile.model;
+  const listed = list.some(model => model.id === current);
+  return <select aria-label={label} className="block w-full rounded-md border bg-background px-3 py-2 text-sm text-foreground" disabled={models.isLoading} value={current} onChange={event => onChange(event.target.value)}>
+    {models.isLoading && <option value={current}>{current} (loading the list…)</option>}
+    {!models.isLoading && !listed && current && <option value={current}>{current} (not offered by this account)</option>}
+    {list.map(model => <option key={model.id} value={model.id}>{model.label && model.label !== model.id ? `${model.label} (${model.id})` : model.id}</option>)}
+  </select>;
 }
 
 /** Native connector surface shared by all plugins implementing the pool contract. */
@@ -164,7 +191,7 @@ function PoolConnector({ companyId, pluginKey, connection }: { companyId: string
         <details className="rounded-lg border border-border"><summary className="cursor-pointer px-4 py-3 text-sm font-medium">Advanced</summary><fieldset disabled={disabled} className="space-y-4 border-t border-border p-4">
           <label className="flex items-center gap-2 text-sm"><Checkbox checked={draft.mode === "usage_aware"} onCheckedChange={checked => setDraft({ ...draft, mode: checked ? "usage_aware" : "round_robin" })} />Skip connections near their usage limit</label>
           {draft.mode === "usage_aware" && <label className="flex items-center gap-3 text-sm">Skip at<Input className="w-20" aria-label="Usage threshold" type="number" min={1} max={100} step={1} value={draft.thresholdPercent} onChange={event => setDraft({ ...draft, thresholdPercent: Number(event.target.value) })} />% usage</label>}
-          {draft.members.map((member, index) => <div key={member.id} className="space-y-2"><p className={cn("text-sm font-medium", ANALYTICS_MASK_CLASS)}>{accounts.find(account => account.id === member.binding.connectionId)?.name ?? "Connection unavailable"}</p><div className="grid gap-3 sm:grid-cols-2"><label className="space-y-1 text-xs text-muted-foreground">Model<Input aria-label={`Model for connection ${index + 1}`} value={member.profile.model} onChange={event => setDraft({ ...draft, members: draft.members.map(row => row.id === member.id ? { ...row, profile: { ...row.profile, model: event.target.value } } : row) })} /></label><label className="space-y-1 text-xs text-muted-foreground">Effort (optional)<Input aria-label={`Effort for connection ${index + 1}`} value={member.profile.effort ?? ""} onChange={event => { const { effort: _old, ...profile } = member.profile; setDraft({ ...draft, members: draft.members.map(row => row.id === member.id ? { ...row, profile: { ...profile, ...(event.target.value.trim() ? { effort: event.target.value.trim() } : {}) } } : row) }); }} /></label></div></div>)}
+          {draft.members.map((member, index) => <div key={member.id} className="space-y-2"><p className={cn("text-sm font-medium", ANALYTICS_MASK_CLASS)}>{accounts.find(account => account.id === member.binding.connectionId)?.name ?? "Connection unavailable"}</p><div className="grid gap-3 sm:grid-cols-2"><label className="space-y-1 text-xs text-muted-foreground">Model<PoolMemberModelSelect companyId={companyId} member={member} index={index} onChange={model => setDraft({ ...draft, members: draft.members.map(row => row.id === member.id ? { ...row, profile: { ...row.profile, model } } : row) })} /></label><label className="space-y-1 text-xs text-muted-foreground">Effort (optional)<Input aria-label={`Effort for connection ${index + 1}`} value={member.profile.effort ?? ""} onChange={event => { const { effort: _old, ...profile } = member.profile; setDraft({ ...draft, members: draft.members.map(row => row.id === member.id ? { ...row, profile: { ...profile, ...(event.target.value.trim() ? { effort: event.target.value.trim() } : {}) } } : row) }); }} /></label></div></div>)}
         </fieldset></details>
         <section aria-labelledby="pool-used-by" className="space-y-3">
           <h2 id="pool-used-by" className="text-sm font-semibold">Used by</h2>
