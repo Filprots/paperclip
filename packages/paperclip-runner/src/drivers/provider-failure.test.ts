@@ -65,6 +65,11 @@ describe("provider failure boundary", () => {
       provider: "anthropic", phase: "turn", category: "quota_exhausted", retryability: "requires_action",
       message: `${generic}\nYou've hit your session limit · resets 2am (UTC)` } } });
     expect(terminal("The Claude account has no available quota.")).toMatchObject({ error: { providerFailure: { category: "quota_exhausted" } } });
+    // irris: the hyphenated window and the prepaid-credit wording are an exhausted allowance too (todo 2026-12-11_13/01).
+    expect(terminal("You've hit your 5-hour limit · resets 8:20pm (Europe/Berlin)")).toMatchObject({ error: { providerFailure: {
+      category: "quota_exhausted", message: `${generic}\nYou've hit your 5-hour limit · resets 8:20pm (Europe/Berlin)` } } });
+    expect(terminal("You've hit your weekly limit")).toMatchObject({ error: { providerFailure: { category: "quota_exhausted" } } });
+    expect(terminal("Credit balance is too low")).toMatchObject({ error: { providerFailure: { category: "quota_exhausted" } } });
     expect(terminal("Claude is temporarily rate limited.")).toMatchObject({ error: { providerFailure: { category: "rate_limit" } } });
     // Context, turn and configured budget limits are not an account allowance.
     for (const title of ["This Claude turn reached its configured limit.", "This Claude session reached its configured budget.", "Context window limit exceeded"]) {
