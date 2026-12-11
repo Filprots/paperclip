@@ -3140,6 +3140,54 @@ export function agentRoutes(
     }
   });
 
+  // irris: the models Anthropic offers one Claude API-key account, read with that account's own key, so the pool
+  // form and the agent settings list what the supplier offers it (IRRISketch todo 2026-12-11_11/01). The server has no
+  // ANTHROPIC_API_KEY of its own, so without this the list is the one shipped with the version. Any failure → null:
+  // the caller keeps the shipped list. Only model ids and names leave this function, never the key.
+  const irrisClaudeAccountModels = new Map<string, { expiresAt: number; models: { id: string; label: string }[] }>();
+  async function irrisClaudeModelsForAccount(req: Request, companyId: string, type: string, raw: string, refresh: boolean) {
+    try {
+      if (raw.length > 4096) return null;
+      const binding = aiConnectionBindingSchema.parse(JSON.parse(raw));
+      if (binding.provider !== "anthropic" || binding.method !== "api_key" || binding.mode === "responsible_user") return null;
+      const agentId = asNonEmptyString(req.query.agentId);
+      if (agentId) {
+        const agent = await svc.getById(agentId);
+        if (!agent || agent.companyId !== companyId) return null;
+        await assertCanUpdateAgent(req, agent);
+      } else await assertCanCreateAgentsForCompany(req, companyId);
+      const cacheKey = `${companyId}:${binding.connectionId}:${binding.grantId}`;
+      const hit = irrisClaudeAccountModels.get(cacheKey);
+      if (!refresh && hit && hit.expiresAt > Date.now()) return hit.models;
+      const service = aiConnectionService(db);
+      const allowUninstalledShared = !agentId && await canInstallSharedAiConnectionForNewAgent(db, req, companyId, binding);
+      const selection = await service.select({ companyId, userId: responsibleUserForAiRequest(req), agentId: agentId ?? "00000000-0000-0000-0000-000000000000",
+        adapterType: type, runnerProvider: type === "paperclip_runner" ? "acpx" : undefined, acpxAgent: type === "paperclip_runner" ? "claude" : undefined,
+        binding, allowUninstalledPersonal: true, allowUninstalledShared });
+      const ai = (selection.connection.config as { ai?: { routing?: unknown } } | null)?.ai;
+      if (ai?.routing) return null;
+      const apiKey = await service.credential(selection);
+      if (!apiKey) return null;
+      const response = await fetch("https://api.anthropic.com/v1/models?limit=1000", {
+        headers: { "anthropic-version": "2023-06-01", "x-api-key": apiKey },
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (!response.ok) return null;
+      const payload = await response.json() as { data?: unknown };
+      const models: { id: string; label: string }[] = [];
+      for (const item of Array.isArray(payload.data) ? payload.data : []) {
+        const record = item as { id?: unknown; display_name?: unknown };
+        if (typeof record.id !== "string" || !record.id.trim() || models.some(model => model.id === record.id)) continue;
+        models.push({ id: record.id, label: typeof record.display_name === "string" && record.display_name.trim() ? record.display_name : record.id });
+      }
+      if (models.length === 0) return null;
+      irrisClaudeAccountModels.set(cacheKey, { expiresAt: Date.now() + 10 * 60_000, models });
+      return models;
+    } catch {
+      return null;
+    }
+  }
+
   router.get("/companies/:companyId/adapters/:type/models", async (req, res) => {
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
@@ -3251,6 +3299,14 @@ export function agentRoutes(
     if (modelAdapterType === "opencode_local" && environment && environment.driver !== "local") {
       res.json(requireServerAdapter(modelAdapterType).models ?? []);
       return;
+    }
+    if (modelAdapterType === "claude_local" && typeof req.query.aiConnection === "string") {
+      const accountModels = await irrisClaudeModelsForAccount(req, companyId, type, req.query.aiConnection, refresh);
+      if (accountModels) {
+        res.setHeader("Cache-Control", "no-store");
+        res.json(accountModels);
+        return;
+      }
     }
     const models = refresh
       ? await refreshAdapterModels(modelAdapterType)
