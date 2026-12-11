@@ -1,7 +1,7 @@
 import type { ConnectionManagementContext } from "./connection-management.js";
 import { randomUUID } from "node:crypto";
 import { and, eq, ne, sql } from "drizzle-orm";
-import { aiConnectionPools, aiConnectionRouterCursors, aiConnectionTaskPins, companySecrets, connectionGrants, instanceSettings, plugins, toolApplications, toolConnections, toolConnectionInstalls, type Db } from "@paperclipai/db";
+import { agents, aiConnectionPools, aiConnectionRouterCursors, aiConnectionTaskPins, companySecrets, connectionGrants, instanceSettings, plugins, toolApplications, toolConnections, toolConnectionInstalls, type Db } from "@paperclipai/db";
 import { aiConnectionRouterAppDefinition, aiConnectionRouterSlug, aiConnectionPoolConfigSchema, isAiConnectionCompatible, type AiConnectionPool, type AiConnectionPoolMember, type AiConnectionRouterRequest, type AiConnectionRouterSelection, type AiConnectionPoolSaveInput, type AiConnectionUsage } from "@paperclipai/shared";
 import { isCodexLocalKnownModel, codexLocalReasoningEffortsForModel } from "@paperclipai/adapter-codex-local";
 import { models as claudeModels, claudeLocalReasoningEffortsForModel } from "@paperclipai/adapter-claude-local";
@@ -25,6 +25,44 @@ export class AiConnectionPoolExhausted extends Error {
   constructor(readonly retryAt: string, readonly poolId: string) { super("All eligible pool accounts are over their usage limit. Waiting for usage to reset."); }
 }
 
+// irris: whether a pool account can run a model. An Anthropic account takes any Claude id, not only the ids shipped
+// with this version (the pool form and the agent settings list what Anthropic offers the account; IRRISketch todo
+// 2026-12-11_11/01).
+export function irrisMemberSupportsModel(provider: string, value: string) {
+  return provider === "openai" ? isCodexLocalKnownModel(value)
+    : provider === "anthropic" ? claudeModels.some((m) => m.id === value) || /^claude-[a-z0-9][a-z0-9.-]*$/.test(value)
+    : provider === "xai" ? grokModels.some((m) => m.id === value) : value.startsWith("openrouter/");
+}
+
+const IRRIS_EFFORT_KEYS = ["modelReasoningEffort", "reasoningEffort", "effort", "variant"] as const;
+const irrisText = (value: unknown) => typeof value === "string" && value.trim() ? value.trim() : undefined;
+const irrisEffortOf = (source: Record<string, unknown> | undefined) => {
+  for (const key of IRRIS_EFFORT_KEYS) { const value = irrisText(source?.[key]); if (value) return value; }
+  return undefined;
+};
+
+/**
+ * irris: the agent picks the model, the pool picks the account (the board, 2026-12-11: "i thought the model is picked
+ * by agent, not by connection pool … i want to use same pool by architect and tester. but i dont want them both use
+ * same model from pool"; IRRISketch todo 2026-12-11_11/01). Upstream runs a pooled agent on the account's model and
+ * effort and ignores the agent's own. Here, for each account, first wins:
+ *   1. the task's own override (upstream's only override);
+ *   2. the agent's choice for the account's provider, `runtimeConfig.irrisPoolModels[provider]` = { model?, effort? };
+ *   3. the agent's own model and effort, when the account can run that model;
+ *   4. the account's fallback model and effort (the pool form).
+ * A model or effort the account cannot run falls back to the account's own (poolMemberRuntimeConfig does that).
+ */
+export function irrisPoolMemberOverrides(member: AiConnectionPoolMember, agent: { adapterConfig?: unknown; runtimeConfig?: unknown } | undefined, task: Record<string, unknown> = {}) {
+  const own = (agent?.adapterConfig ?? {}) as Record<string, unknown>;
+  const choices = ((agent?.runtimeConfig ?? {}) as Record<string, unknown>).irrisPoolModels;
+  const choice = (choices && typeof choices === "object" ? (choices as Record<string, unknown>)[member.binding.provider] : undefined) as Record<string, unknown> | undefined;
+  const ownModel = irrisText(own.model);
+  const ownFits = ownModel !== undefined && irrisMemberSupportsModel(member.binding.provider, ownModel);
+  const model = irrisText(task.model) ?? irrisText(choice?.model) ?? (ownFits ? ownModel : undefined);
+  const effort = irrisEffortOf(task) ?? irrisText(choice?.effort) ?? (ownFits && !irrisText(choice?.model) ? irrisEffortOf(own) : undefined);
+  return { ...(model ? { model } : {}), ...(effort ? { effort } : {}) };
+}
+
 /** Routing can override provider/model only, never environment, permissions, or instructions. */
 export function poolMemberRuntimeConfig(member: AiConnectionPoolMember, adapterType: string, overrides: Record<string, unknown> = {}) {
   const notes: string[] = [];
@@ -35,9 +73,7 @@ export function poolMemberRuntimeConfig(member: AiConnectionPoolMember, adapterT
     : provider === "xai" ? profile.provider === "acpx" && profile.acpxAgent === "grok"
     : profile.provider === "opencode";
   if (!expected) throw unprocessable("Pool member harness does not match its account");
-  const supportsModel = (value: string) => provider === "openai" ? isCodexLocalKnownModel(value)
-    : provider === "anthropic" ? claudeModels.some((m) => m.id === value)
-    : provider === "xai" ? grokModels.some((m) => m.id === value) : value.startsWith("openrouter/");
+  const supportsModel = (value: string) => irrisMemberSupportsModel(provider, value);
   const config: Record<string, unknown> = { provider: profile.provider, ...(profile.acpxAgent ? { acpxAgent: profile.acpxAgent } : {}), model: profile.model };
   const validate = () => {
     if (!isAiConnectionCompatible(member.binding, adapterType, config.model, config.provider, config.acpxAgent)) throw unprocessable("Pool member is incompatible with this harness");
@@ -244,10 +280,11 @@ export function aiConnectionRouterService(db: Db, workerManager?: PluginWorkerMa
       }
       const deadline = Date.now() + 15_000;
       const candidates: AiConnectionRouterRequest["candidates"] = [];
+      const [irrisAgent] = await db.select({ adapterConfig: agents.adapterConfig, runtimeConfig: agents.runtimeConfig }).from(agents).where(and(eq(agents.id, input.agentId), eq(agents.companyId, input.companyId)));
       for (const member of pin ? [pin.member] : pool.members) {
         if (!pin && limited.has(member.binding.grantId)) continue;
         try {
-          const effective = poolMemberRuntimeConfig(member, input.adapterType, input.overrides);
+          const effective = poolMemberRuntimeConfig(member, input.adapterType, irrisPoolMemberOverrides(member, irrisAgent, input.overrides));
           const selection: AiConnectionRouterSelection = { poolId: row.id, memberId: member.id, binding: member.binding, runtimeConfig: effective.config, notes: effective.notes };
           await validateSelection(selection);
           candidates.push({ member, runtimeConfig: effective.config, notes: effective.notes });

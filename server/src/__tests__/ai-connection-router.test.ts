@@ -8,7 +8,7 @@ import { and, eq } from "drizzle-orm";
 import { createDb, closeRegisteredClients, companies, agents, authUsers, companyMemberships, connectionGrants, plugins, aiConnectionRouterCursors, aiConnectionTaskPins, toolConnections, companySecrets, heartbeatRuns, issues, dotAgentBindings, grokBotRoutines } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "@paperclipai/db/test-embedded-postgres";
 import type { AiConnectionPoolMember, AiConnectionRouterRequest, AiConnectionRouterResult, PaperclipPluginManifestV1 } from "@paperclipai/shared";
-import { aiConnectionRouterService, AiConnectionPoolExhausted, poolMemberRuntimeConfig, applyAiConnectionRouterTaskSettings } from "../services/ai-connection-router.js";
+import { aiConnectionRouterService, AiConnectionPoolExhausted, poolMemberRuntimeConfig, applyAiConnectionRouterTaskSettings, irrisPoolMemberOverrides } from "../services/ai-connection-router.js";
 import { aiConnectionSessionCompatibilityInputs } from "../services/ai-connection-session.js";
 import { projectPaperclipRunnerTaskConfig, resolvePaperclipRunnerNativeProviderInput } from "../services/native-runtime/provider-profile.js";
 import { aiConnectionService } from "../services/ai-connections.js";
@@ -601,6 +601,48 @@ describe("durable, authorized connection routing", () => {
       await db.delete(heartbeatRuns).where(eq(heartbeatRuns.id, pooled!.id));
       await db.delete(heartbeatRuns).where(eq(heartbeatRuns.id, plain!.id));
     }
+  });
+  it("irris: the agent picks the model, the pool picks the account", async () => {
+    await instanceSettingsService(db).updateExperimental({ enableAiConnectionRouters: true });
+    const claudeMember = members.find(member => member.binding.provider === "anthropic")!;
+    const pool = await makePool({ members: [claudeMember] });
+    const setAgent = (id: string, adapterConfig: Record<string, unknown>, runtimeConfig: Record<string, unknown> = {}) =>
+      db.update(agents).set({ adapterConfig, runtimeConfig }).where(eq(agents.id, id));
+    try {
+      // Two agents on the same pool and the same account each run their own model and effort.
+      await setAgent(agentId, { model: "claude-opus-5-5", modelReasoningEffort: "high" });
+      await setAgent(secondAgentId, { model: "claude-sonnet-5-5" });
+      const architect = await resolve(pool.id, "agent-model-architect");
+      const tester = await resolve(pool.id, "agent-model-tester", { agentId: secondAgentId });
+      expect(architect.memberId).toBe(claudeMember.id);
+      expect(tester.memberId).toBe(claudeMember.id);
+      expect(architect.runtimeConfig).toMatchObject({ model: "claude-opus-5-5", modelReasoningEffort: "high" });
+      expect(tester.runtimeConfig.model).toBe("claude-sonnet-5-5");
+      // The agent's choice for the provider beats its own model; a task's override beats both.
+      await setAgent(agentId, { model: "claude-opus-5-5" }, { irrisPoolModels: { anthropic: { model: "claude-fable-5-2" } } });
+      expect((await resolve(pool.id, "agent-model-choice")).runtimeConfig.model).toBe("claude-fable-5-2");
+      expect((await resolve(pool.id, "agent-model-task", { overrides: { model: "claude-sonnet-5-5" } })).runtimeConfig.model).toBe("claude-sonnet-5-5");
+      // No model of its own: the account's fallback.
+      await setAgent(agentId, {});
+      expect((await resolve(pool.id, "agent-model-none")).runtimeConfig.model).toBe(claudeMember.profile.model);
+    } finally {
+      await setAgent(agentId, {});
+      await setAgent(secondAgentId, {});
+    }
+  });
+  it("irris: an agent's model reaches only the accounts that can run it", () => {
+    const codex = members.find(member => member.binding.provider === "openai")!;
+    const claude = members.find(member => member.binding.provider === "anthropic")!;
+    const agent = { adapterConfig: { model: "claude-opus-5-5", modelReasoningEffort: "high" }, runtimeConfig: { irrisPoolModels: { openai: { model: "gpt-5.6-sol", effort: "medium" } } } };
+    expect(irrisPoolMemberOverrides(claude, agent)).toEqual({ model: "claude-opus-5-5", effort: "high" });
+    // The Claude model and its effort do not reach the OpenAI account; the agent's choice for OpenAI does.
+    expect(irrisPoolMemberOverrides(codex, agent)).toEqual({ model: "gpt-5.6-sol", effort: "medium" });
+    expect(irrisPoolMemberOverrides(codex, { adapterConfig: agent.adapterConfig })).toEqual({});
+    expect(poolMemberRuntimeConfig(codex, "paperclip_runner", irrisPoolMemberOverrides(codex, { adapterConfig: agent.adapterConfig })).config).toMatchObject({ model: codex.profile.model, modelReasoningEffort: codex.profile.effort });
+    // A Claude id newer than the shipped list is accepted for an Anthropic account.
+    expect(poolMemberRuntimeConfig(claude, "paperclip_runner", { model: "claude-haiku-5-5" }).config.model).toBe("claude-haiku-5-5");
+    // A task's own effort wins over the agent's.
+    expect(irrisPoolMemberOverrides(claude, agent, { effort: "low" })).toEqual({ model: "claude-opus-5-5", effort: "low" });
   });
 });
 
