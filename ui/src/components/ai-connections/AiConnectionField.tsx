@@ -15,6 +15,7 @@ import { aiConnectionsApi } from "@/api/ai-connections";
 import { describeError } from "@/api/errors";
 import { useQueryView } from "@/components/QueryView";
 import { AiConnectionSelect } from "./AiConnectionSelect";
+import { IrrisPoolAgentModels, type IrrisPoolModels } from "./IrrisPoolAgentModels";
 import { AiProviderSetup } from "./AiProviderSetup";
 import { AiConnectionCredentialStep } from "./AiConnectionCredentialStep";
 import { AiConnectionLegacyNotice } from "./AiConnectionManagement";
@@ -93,6 +94,8 @@ export function AiConnectionField({
   preferAdvanced = false,
   routerAdapterType,
   onUseHarnessAuth,
+  poolModels,
+  onPoolModelsChange,
 }: {
   companyId: string;
   agentId?: string;
@@ -107,6 +110,9 @@ export function AiConnectionField({
   preferAdvanced?: boolean;
   routerAdapterType?: string;
   onUseHarnessAuth?: () => void;
+  /** irris: per-provider model and effort for a pooled agent (IrrisPoolAgentModels); shown only when given. */
+  poolModels?: IrrisPoolModels;
+  onPoolModelsChange?: (next: IrrisPoolModels) => void;
 }) {
   const piProvider = adapterType === "pi_local" ? model?.split("/")[0] : undefined;
   const provider = adapterType === "pi_local" && ["anthropic", "openai", "google", "openrouter"].includes(piProvider ?? "")
@@ -202,6 +208,11 @@ export function AiConnectionField({
         </select>
         {value?.mode === "router" && <span className="text-muted-foreground">New tasks rotate. Existing tasks keep their account.</span>}
       </label>}
+      {value?.mode === "router" && onPoolModelsChange && (() => {
+        const pool = accounts.data?.pools?.find(candidate => candidate.id === value.connectionId);
+        return pool ? <IrrisPoolAgentModels companyId={companyId} pool={pool} ownProvider={provider} ownModel={model}
+          value={poolModels} onChange={onPoolModelsChange} readOnly={readOnly} /> : null;
+      })()}
       {value?.mode !== "router" && <AiConnectionSelect
         adapterType={adapterType}
         model={model}

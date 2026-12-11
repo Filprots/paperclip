@@ -42,7 +42,7 @@ function memberOf(account: AiManagedConnectionSummary): AiConnectionPoolMember {
 }
 
 /**
- * irris: each account's model is chosen from a list, not typed (a typo was saved and failed every run on that account).
+ * irris: each account's fallback model (the agent picks its own model; ai-connection-router irrisPoolMemberOverrides) is chosen from a list, not typed (a typo was saved and failed every run on that account).
  * The list is the models route's answer for this account: for a Claude API key, the models Anthropic offers that key;
  * otherwise Paperclip's list for the harness. A model not in the list stays selectable, marked, so nothing changes by
  * itself; if the list cannot be read, the text field comes back. Todo 2026-12-11_11/01.
@@ -53,7 +53,7 @@ export function PoolMemberModelSelect({ companyId, member, index, onChange }: { 
     queryFn: () => agentsApi.adapterModels(companyId, "paperclip_runner", { provider: member.profile.provider, acpxAgent: member.profile.acpxAgent, aiConnection: member.binding }),
     staleTime: 5 * 60_000,
   });
-  const label = `Model for connection ${index + 1}`;
+  const label = `Fallback model for connection ${index + 1}`;
   const list = models.data ?? [];
   if (models.isError || (models.isSuccess && list.length === 0))
     return <Input aria-label={label} value={member.profile.model} onChange={event => onChange(event.target.value)} />;
@@ -191,7 +191,7 @@ function PoolConnector({ companyId, pluginKey, connection }: { companyId: string
         <details className="rounded-lg border border-border"><summary className="cursor-pointer px-4 py-3 text-sm font-medium">Advanced</summary><fieldset disabled={disabled} className="space-y-4 border-t border-border p-4">
           <label className="flex items-center gap-2 text-sm"><Checkbox checked={draft.mode === "usage_aware"} onCheckedChange={checked => setDraft({ ...draft, mode: checked ? "usage_aware" : "round_robin" })} />Skip connections near their usage limit</label>
           {draft.mode === "usage_aware" && <label className="flex items-center gap-3 text-sm">Skip at<Input className="w-20" aria-label="Usage threshold" type="number" min={1} max={100} step={1} value={draft.thresholdPercent} onChange={event => setDraft({ ...draft, thresholdPercent: Number(event.target.value) })} />% usage</label>}
-          {draft.members.map((member, index) => <div key={member.id} className="space-y-2"><p className={cn("text-sm font-medium", ANALYTICS_MASK_CLASS)}>{accounts.find(account => account.id === member.binding.connectionId)?.name ?? "Connection unavailable"}</p><div className="grid gap-3 sm:grid-cols-2"><label className="space-y-1 text-xs text-muted-foreground">Model<PoolMemberModelSelect companyId={companyId} member={member} index={index} onChange={model => setDraft({ ...draft, members: draft.members.map(row => row.id === member.id ? { ...row, profile: { ...row.profile, model } } : row) })} /></label><label className="space-y-1 text-xs text-muted-foreground">Effort (optional)<Input aria-label={`Effort for connection ${index + 1}`} value={member.profile.effort ?? ""} onChange={event => { const { effort: _old, ...profile } = member.profile; setDraft({ ...draft, members: draft.members.map(row => row.id === member.id ? { ...row, profile: { ...profile, ...(event.target.value.trim() ? { effort: event.target.value.trim() } : {}) } } : row) }); }} /></label></div></div>)}
+          {draft.members.map((member, index) => <div key={member.id} className="space-y-2"><p className={cn("text-sm font-medium", ANALYTICS_MASK_CLASS)}>{accounts.find(account => account.id === member.binding.connectionId)?.name ?? "Connection unavailable"}</p><div className="grid gap-3 sm:grid-cols-2"><label className="space-y-1 text-xs text-muted-foreground" title="Used only for an agent whose own model this account cannot run, or that has none (the agent picks the model)">Fallback model<PoolMemberModelSelect companyId={companyId} member={member} index={index} onChange={model => setDraft({ ...draft, members: draft.members.map(row => row.id === member.id ? { ...row, profile: { ...row.profile, model } } : row) })} /></label><label className="space-y-1 text-xs text-muted-foreground">Effort (optional)<Input aria-label={`Effort for connection ${index + 1}`} value={member.profile.effort ?? ""} onChange={event => { const { effort: _old, ...profile } = member.profile; setDraft({ ...draft, members: draft.members.map(row => row.id === member.id ? { ...row, profile: { ...profile, ...(event.target.value.trim() ? { effort: event.target.value.trim() } : {}) } } : row) }); }} /></label></div></div>)}
         </fieldset></details>
         <section aria-labelledby="pool-used-by" className="space-y-3">
           <h2 id="pool-used-by" className="text-sm font-semibold">Used by</h2>
