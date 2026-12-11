@@ -1428,7 +1428,8 @@ function AskUserQuestionsCard({
                 </div>
                 <span aria-hidden className="text-muted-foreground"> · {question.required ? "Required" : "Optional"}</span>
               </div>
-              {question.helpText ? <span className="text-xs leading-4.5 text-muted-foreground">{question.helpText}</span> : null}
+              {/* irris: the help text is Markdown, so a card can link its decision page (links open, media stays inert) */}
+              {question.helpText ? <MarkdownBody className="text-xs leading-4.5 text-muted-foreground" externalReferences={externalReferences} mediaMode="reference">{question.helpText}</MarkdownBody> : null}
               <span className="sr-only" id={`${interaction.id}-${question.id}-requirements`}>
                 {question.selectionMode === "single" ? "Choose one answer." : "Choose one or more answers."} {question.required ? "Required." : "Optional."}
               </span>
