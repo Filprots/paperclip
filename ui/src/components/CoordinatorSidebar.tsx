@@ -4,6 +4,8 @@ import { Inbox, Boxes, CircleCheck, Compass, Folder, History, LayoutDashboard, M
 import type { Agent, IssueSummary, Project } from "@paperclipai/shared";
 import { useCoordinatorAttentionCount } from "@/hooks/useCoordinatorAttentionCount";
 import { instanceSettingsApi } from "@/api/instanceSettings";
+import { pluginsApi } from "@/api/plugins";
+import { pluginMenuDestinations } from "@/lib/plugin-menu-destinations";
 import { useAgentChatNavigation } from "@/hooks/useAgentChatNavigation";
 import { useResponsibilitiesEnabled } from "@/hooks/useResponsibilitiesEnabled";
 import { useRecentTasks } from "@/hooks/useRecentTasks";
@@ -139,12 +141,21 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
   // Responsibilities (experimental) is home, named Dashboard, and leads Chat,
   // Tasks and Inbox. The classic dashboard leaves More: one Dashboard at a time.
   const { enabled: responsibilitiesHome } = useResponsibilitiesEnabled();
-  const destinations = useMemo(() => {
+  // irris: plugins that declare a routed page AND a sidebar entry get a row after the built-in ones (see
+  // lib/plugin-menu-destinations.ts); this layout never drew a plugin's sidebar entry before.
+  const { data: pluginContributions } = useQuery({
+    queryKey: queryKeys.plugins.uiContributions,
+    queryFn: () => pluginsApi.listUiContributions(),
+    enabled: !!companyId,
+  });
+  const { destinations, firstPluginIndex } = useMemo(() => {
     const base = responsibilitiesHome
       ? moreDestinations.filter((item) => item.to !== "/dashboard")
       : moreDestinations;
-    return experimental?.enableCases ? [...base, { label: "Cases", to: "/cases", icon: Boxes }] : base;
-  }, [experimental?.enableCases, responsibilitiesHome]);
+    const builtIn = experimental?.enableCases ? [...base, { label: "Cases", to: "/cases", icon: Boxes }] : base;
+    const extra = pluginMenuDestinations(pluginContributions).filter((row) => !builtIn.some((item) => item.to === row.to));
+    return { destinations: [...builtIn, ...extra], firstPluginIndex: extra.length ? builtIn.length : -1 };
+  }, [experimental?.enableCases, responsibilitiesHome, pluginContributions]);
   const [moreOpen, setMoreOpen] = useState(false);
   const [recentsOpen, setRecentsOpen] = useState(true);
   const moreContentRef = useRef<HTMLDivElement>(null);
@@ -206,7 +217,7 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
           <FlyoutTrigger asChild><button type="button" aria-label="More workspace pages" className="design-sidebar-item flex w-auto items-center gap-2.5 rounded-lg py-1.5 text-left transition-colors focus-visible:ring-2 focus-visible:ring-ring"><MoreHorizontal className="size-4 shrink-0" /><span>More</span></button></FlyoutTrigger>
           <FlyoutContent ref={moreContentRef} tabIndex={-1} onOpenAutoFocus={(event) => { event.preventDefault(); moreContentRef.current?.focus(); }} side={isMobile ? "bottom" : "right"} align="start" className="w-56 p-1" aria-label="More workspace pages">
             {destinations.map(({ label, to, icon: Icon }, index) => <div key={to}>
-                {index === 6 || index === 10 ? <div role="separator" className="my-1 border-t border-border" /> : null}
+                {index === 6 || index === 10 || index === firstPluginIndex ? <div role="separator" className="my-1 border-t border-border" /> : null}
                 <div className="group/navigation-pin relative flex items-center rounded-sm transition-colors hover:bg-accent">
                   <Link to={to} onClick={() => { setMoreOpen(false); if (isMobile) setSidebarOpen(false); }} className="flex min-w-0 flex-1 items-center gap-2 rounded-sm px-2 py-1.5 pr-10 text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring">
                     <Icon className="size-4 shrink-0 text-muted-foreground" />{label}
