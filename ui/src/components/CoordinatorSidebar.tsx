@@ -5,6 +5,7 @@ import type { Agent, IssueSummary, Project } from "@paperclipai/shared";
 import { useCoordinatorAttentionCount } from "@/hooks/useCoordinatorAttentionCount";
 import { instanceSettingsApi } from "@/api/instanceSettings";
 import { pluginsApi } from "@/api/plugins";
+import { useCompany } from "@/context/CompanyContext";
 import { pluginMenuDestinations } from "@/lib/plugin-menu-destinations";
 import { useAgentChatNavigation } from "@/hooks/useAgentChatNavigation";
 import { useResponsibilitiesEnabled } from "@/hooks/useResponsibilitiesEnabled";
@@ -143,6 +144,7 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
   const { enabled: responsibilitiesHome } = useResponsibilitiesEnabled();
   // irris: plugins that declare a routed page AND a sidebar entry get a row after the built-in ones (see
   // lib/plugin-menu-destinations.ts); this layout never drew a plugin's sidebar entry before.
+  const { selectedCompany } = useCompany();
   const { data: pluginContributions } = useQuery({
     queryKey: queryKeys.plugins.uiContributions,
     queryFn: () => pluginsApi.listUiContributions(),
@@ -153,9 +155,9 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
       ? moreDestinations.filter((item) => item.to !== "/dashboard")
       : moreDestinations;
     const builtIn = experimental?.enableCases ? [...base, { label: "Cases", to: "/cases", icon: Boxes }] : base;
-    const extra = pluginMenuDestinations(pluginContributions).filter((row) => !builtIn.some((item) => item.to === row.to));
+    const extra = pluginMenuDestinations(pluginContributions, selectedCompany?.issuePrefix).filter((row) => !builtIn.some((item) => item.to === row.to));
     return { destinations: [...builtIn, ...extra], firstPluginIndex: extra.length ? builtIn.length : -1 };
-  }, [experimental?.enableCases, responsibilitiesHome, pluginContributions]);
+  }, [experimental?.enableCases, responsibilitiesHome, pluginContributions, selectedCompany?.issuePrefix]);
   const [moreOpen, setMoreOpen] = useState(false);
   const [recentsOpen, setRecentsOpen] = useState(true);
   const moreContentRef = useRef<HTMLDivElement>(null);
