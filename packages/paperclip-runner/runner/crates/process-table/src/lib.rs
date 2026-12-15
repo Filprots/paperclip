@@ -6,6 +6,8 @@
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
+use std::collections::HashMap;
+
 /// One process as the kernel reported it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ProcessEntry {
@@ -65,7 +67,116 @@ pub fn read(pid: i32) -> Read {
     if pid <= 0 {
         return Read::Gone;
     }
-    platform::read(pid)
+    platform::read(pid).0
+}
+
+/// One read of the table by a [`Scanner`]: the snapshot, and the session of
+/// each process where the platform reads it together with the rest.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Scan {
+    pub snapshot: Snapshot,
+    sessions: HashMap<i32, i32>,
+}
+
+impl From<Snapshot> for Scan {
+    fn from(snapshot: Snapshot) -> Self {
+        Self {
+            snapshot,
+            sessions: HashMap::new(),
+        }
+    }
+}
+
+impl Scan {
+    /// The session of a listed process as this scan read it, with the same
+    /// meaning as [`session`]. A process whose session was not read with it
+    /// is asked now.
+    pub fn session(&self, pid: i32) -> Option<i32> {
+        match self.sessions.get(&pid) {
+            Some(sid) => Some(*sid).filter(|sid| *sid > 0),
+            None => session(pid),
+        }
+    }
+}
+
+/// One process as a [`Scanner`] last read it.
+#[derive(Clone, Copy, Debug)]
+struct Known {
+    /// The identity of the process's table entry (Linux: the inode of
+    /// `/proc/<pid>`, new for every process that gets the PID).
+    ino: u64,
+    entry: ProcessEntry,
+    session: Option<i32>,
+}
+
+/// Reads the table repeatedly without reading every process every time.
+///
+/// Each scan lists the PIDs, which is cheap, and reads a process's details
+/// only when it is new to the scanner, when its table entry is no longer the
+/// one read before, when the caller asks for it, or on a full scan. Every
+/// other process keeps the details of its last read. On a platform that
+/// cannot tell one table entry from the next, every scan reads every process.
+#[derive(Debug, Default)]
+pub struct Scanner {
+    known: HashMap<i32, Known>,
+}
+
+impl Scanner {
+    /// Lists every process. `full` reads every process again; otherwise a
+    /// known process is read again only when `fresh` returns true for it.
+    /// `None` when the table cannot be read at all.
+    pub fn scan(&mut self, full: bool, fresh: impl Fn(i32) -> bool) -> Option<Scan> {
+        let listed = platform::listing()?;
+        Some(self.scan_listed(listed, full, fresh, platform::read))
+    }
+
+    fn scan_listed(
+        &mut self,
+        listed: Vec<(i32, Option<u64>)>,
+        full: bool,
+        fresh: impl Fn(i32) -> bool,
+        mut read: impl FnMut(i32) -> (Read, Option<i32>),
+    ) -> Scan {
+        let mut scan = Scan::default();
+        let mut known = HashMap::with_capacity(listed.len());
+        for (pid, ino) in listed.into_iter().filter(|(pid, _)| *pid > 0) {
+            let kept = match ino {
+                Some(ino) if !full && !fresh(pid) => self
+                    .known
+                    .get(&pid)
+                    .filter(|known| known.ino == ino)
+                    .copied(),
+                _ => None,
+            };
+            let (entry, session) = match kept {
+                Some(kept) => (kept.entry, kept.session),
+                None => match read(pid) {
+                    (Read::Present(entry), session) => (entry, session),
+                    (Read::Gone, _) => continue,
+                    (Read::Unreadable, _) => {
+                        scan.snapshot.unreadable.push(pid);
+                        continue;
+                    }
+                },
+            };
+            scan.snapshot.entries.push(entry);
+            if let Some(session) = session {
+                scan.sessions.insert(pid, session);
+            }
+            if let Some(ino) = ino {
+                known.insert(
+                    pid,
+                    Known {
+                        ino,
+                        entry,
+                        session,
+                    },
+                );
+            }
+        }
+        self.known = known;
+        scan
+    }
 }
 
 /// The session a process belongs to. `None` when the process cannot be read,
@@ -104,7 +215,17 @@ mod platform {
         Some(pids.into_iter().filter(|pid| *pid > 0).collect())
     }
 
-    pub(super) fn read(pid: i32) -> Read {
+    /// PIDs without an entry identity: macOS has none to offer.
+    pub(super) fn listing() -> Option<Vec<(i32, Option<u64>)>> {
+        Some(pids()?.into_iter().map(|pid| (pid, None)).collect())
+    }
+
+    /// The process, and no session: it is read on demand.
+    pub(super) fn read(pid: i32) -> (Read, Option<i32>) {
+        (read_info(pid), None)
+    }
+
+    fn read_info(pid: i32) -> Read {
         let mut info = MaybeUninit::<libc::proc_bsdinfo>::zeroed();
         let Ok(size) = i32::try_from(size_of::<libc::proc_bsdinfo>()) else {
             return Read::Unreadable;
@@ -158,28 +279,43 @@ mod platform {
 #[cfg(target_os = "linux")]
 mod platform {
     use super::{ProcessEntry, Read};
+    use std::os::unix::fs::DirEntryExt;
 
     pub(super) fn pids() -> Option<Vec<i32>> {
+        Some(listing()?.into_iter().map(|(pid, _)| pid).collect())
+    }
+
+    /// PIDs with the inode of their `/proc/<pid>` entry, which comes with
+    /// the directory listing at no extra cost. procfs gives a new process a
+    /// new inode, so a PID reused since the last listing shows a new one.
+    pub(super) fn listing() -> Option<Vec<(i32, Option<u64>)>> {
         let entries = std::fs::read_dir("/proc").ok()?;
         Some(
             entries
                 .filter_map(Result::ok)
-                .filter_map(|entry| entry.file_name().to_str()?.parse::<i32>().ok())
+                .filter_map(|entry| {
+                    let pid = entry.file_name().to_str()?.parse::<i32>().ok()?;
+                    Some((pid, Some(entry.ino())))
+                })
                 .collect(),
         )
     }
 
-    pub(super) fn read(pid: i32) -> Read {
+    /// The process and its session, from one read of `/proc/<pid>/stat`.
+    pub(super) fn read(pid: i32) -> (Read, Option<i32>) {
         match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-            Ok(stat) => parse_stat(pid, &stat).map_or(Read::Unreadable, Read::Present),
+            Ok(stat) => (
+                parse_stat(pid, &stat).map_or(Read::Unreadable, Read::Present),
+                parse_session(&stat),
+            ),
             // The process exited between listing and reading.
             Err(error)
                 if error.kind() == std::io::ErrorKind::NotFound
                     || error.raw_os_error() == Some(3) =>
             {
-                Read::Gone
+                (Read::Gone, None)
             }
-            Err(_) => Read::Unreadable,
+            Err(_) => (Read::Unreadable, None),
         }
     }
 
@@ -218,8 +354,12 @@ mod platform {
         None
     }
 
-    pub(super) fn read(_pid: i32) -> Read {
-        Read::Unreadable
+    pub(super) fn listing() -> Option<Vec<(i32, Option<u64>)>> {
+        None
+    }
+
+    pub(super) fn read(_pid: i32) -> (Read, Option<i32>) {
+        (Read::Unreadable, None)
     }
 
     pub(super) fn session(_pid: i32) -> Option<i32> {
@@ -296,5 +436,146 @@ mod tests {
         assert!(session(me).is_some_and(|sid| sid > 0));
         assert_eq!(session(0), None);
         assert_eq!(session(-1), None);
+    }
+
+    fn fake(pid: i32, pgid: i32, started: u64) -> ProcessEntry {
+        ProcessEntry {
+            pid,
+            ppid: 1,
+            pgid,
+            started,
+            zombie: false,
+        }
+    }
+
+    /// Scans `listed` with reads served from `table`, and returns the PIDs
+    /// that were read.
+    fn scan_counting(
+        scanner: &mut Scanner,
+        listed: &[(i32, Option<u64>)],
+        table: &[(ProcessEntry, i32)],
+        full: bool,
+        fresh: &[i32],
+    ) -> (Scan, Vec<i32>) {
+        let mut reads = Vec::new();
+        let scan = scanner.scan_listed(
+            listed.to_vec(),
+            full,
+            |pid| fresh.contains(&pid),
+            |pid| {
+                reads.push(pid);
+                table
+                    .iter()
+                    .find(|(entry, _)| entry.pid == pid)
+                    .map_or((Read::Gone, None), |(entry, sid)| {
+                        (Read::Present(*entry), Some(*sid))
+                    })
+            },
+        );
+        (scan, reads)
+    }
+
+    #[test]
+    fn a_scanner_reads_only_new_changed_or_requested_processes() {
+        let mut scanner = Scanner::default();
+        let first = [(fake(10, 10, 1), 10), (fake(20, 20, 2), 20)];
+        let listed = [(10, Some(100)), (20, Some(200))];
+        let (scan, reads) = scan_counting(&mut scanner, &listed, &first, false, &[]);
+        assert_eq!(reads, vec![10, 20]);
+        assert_eq!(scan.snapshot.entries, vec![first[0].0, first[1].0]);
+        assert_eq!(scan.session(20), Some(20));
+
+        // 20 changed its group since; it is neither new nor requested, so the
+        // scan keeps its last read. 30 is new and is read.
+        let second = [
+            (fake(10, 10, 1), 10),
+            (fake(20, 99, 2), 20),
+            (fake(30, 30, 3), 30),
+        ];
+        let listed = [(10, Some(100)), (20, Some(200)), (30, Some(300))];
+        let (scan, reads) = scan_counting(&mut scanner, &listed, &second, false, &[]);
+        assert_eq!(reads, vec![30]);
+        assert_eq!(scan.snapshot.entries[1].pgid, 20);
+
+        // Asked for: read again.
+        let (scan, reads) = scan_counting(&mut scanner, &listed, &second, false, &[20]);
+        assert_eq!(reads, vec![20]);
+        assert_eq!(scan.snapshot.entries[1].pgid, 99);
+
+        // A full scan reads everything.
+        let (_, reads) = scan_counting(&mut scanner, &listed, &second, true, &[]);
+        assert_eq!(reads, vec![10, 20, 30]);
+    }
+
+    #[test]
+    fn a_scanner_reads_a_reused_pid_and_forgets_exited_processes() {
+        let mut scanner = Scanner::default();
+        let before = [(fake(10, 10, 1), 10), (fake(20, 20, 2), 20)];
+        scan_counting(
+            &mut scanner,
+            &[(10, Some(100)), (20, Some(200))],
+            &before,
+            false,
+            &[],
+        );
+        // 10 exited and its PID names a new process with a new entry; 20
+        // exited and is no longer listed.
+        let after = [(fake(10, 10, 50), 10)];
+        let (scan, reads) = scan_counting(&mut scanner, &[(10, Some(101))], &after, false, &[]);
+        assert_eq!(reads, vec![10]);
+        assert_eq!(scan.snapshot.entries, vec![after[0].0]);
+        assert!(!scanner.known.contains_key(&20));
+        // Listed again later, a forgotten PID is new.
+        let (_, reads) = scan_counting(
+            &mut scanner,
+            &[(10, Some(101)), (20, Some(200))],
+            &[(fake(10, 10, 50), 10), (fake(20, 20, 60), 20)],
+            false,
+            &[],
+        );
+        assert_eq!(reads, vec![20]);
+    }
+
+    #[test]
+    fn a_scanner_keeps_nothing_it_could_not_read_or_identify() {
+        let mut scanner = Scanner::default();
+        // 10 has no entry identity (macOS); 20 cannot be read.
+        let mut reads = Vec::new();
+        for _ in 0..2 {
+            let scan = scanner.scan_listed(
+                vec![(10, None), (20, Some(200))],
+                false,
+                |_| false,
+                |pid| {
+                    reads.push(pid);
+                    if pid == 10 {
+                        (Read::Present(fake(10, 10, 1)), None)
+                    } else {
+                        (Read::Unreadable, None)
+                    }
+                },
+            );
+            assert_eq!(scan.snapshot.entries, vec![fake(10, 10, 1)]);
+            assert_eq!(scan.snapshot.unreadable, vec![20]);
+        }
+        assert_eq!(reads, vec![10, 20, 10, 20]);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_scanner_sees_this_process_as_list_and_session_do() {
+        let me = i32::try_from(std::process::id()).unwrap();
+        let mut scanner = Scanner::default();
+        for full in [true, false] {
+            let scan = scanner.scan(full, |_| false).expect("process table");
+            let entry = scan
+                .snapshot
+                .entries
+                .iter()
+                .find(|entry| entry.pid == me)
+                .expect("self");
+            assert_eq!(Read::Present(*entry), read(me));
+            assert_eq!(scan.session(me), session(me));
+        }
     }
 }
